@@ -1,10 +1,15 @@
-// Interpretação das sessões do Gemini CLI:
+// Interpretação das sessões do Google Antigravity e do Gemini CLI:
 //
-// 1. Gemini CLI moderno (`tmp/<projectHash>/chats/session-*.jsonl`):
+// 1. Google Antigravity (2.0 / CLI / IDE / ACP):
+//    `brain/<conversationId>/.system_generated/logs/transcript.jsonl`
+//    Cada linha é um passo JSON: `USER_INPUT`, `PLANNER_RESPONSE` (model, input_tokens, cache_read_tokens,
+//    output_tokens, thinking, content, tool_calls: [{name, args}]), `GENERIC`, `SYSTEM_MESSAGE`, `ERROR_MESSAGE`.
+//
+// 2. Gemini CLI moderno (`tmp/<projectHash>/chats/session-*.jsonl`):
 //    Linha 1 = metadados (`sessionId`, `projectHash`, `startTime`, `lastUpdated`, `kind`, `cwd?`).
 //    Demais linhas = mensagens (`type: "user" | "gemini" | "info" | "error"`) ou patches (`$set: {lastUpdated}`).
 //
-// 2. Gemini CLI legado (`tmp/<projectHash>/chats/session-*.json`):
+// 3. Gemini CLI legado (`tmp/<projectHash>/chats/session-*.json`):
 //    Objeto JSON único com `sessionId`, `projectHash`, `startTime`, `lastUpdated`, `messages: [...]`.
 //
 // Todo texto visível passa por `maskSecrets` e `truncate`. Linhas desconhecidas ou inválidas são ignoradas.
@@ -16,6 +21,7 @@ import { tr } from '../../../shared/i18n';
 type Rec = Record<string, unknown>;
 
 const TITLE_MAX = 100;
+/** Id seguro de sessão (UUID do Antigravity ou id de sessão do Gemini CLI, sem separadores de caminho). */
 const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
 const SEEN_STATS_MAX = 20_000;
 
@@ -50,7 +56,8 @@ export interface GeminiMeta {
   cwd?: string;
   startedAt?: number;
   lastUpdated?: number;
-  format?: 'gemini-cli';
+  /** 'antigravity' | 'gemini-cli' */
+  format?: 'antigravity' | 'gemini-cli';
 }
 
 export type GeminiSignal =
@@ -62,7 +69,7 @@ export type GeminiSignal =
 
 export interface GeminiState {
   meta?: GeminiMeta;
-  format?: 'gemini-cli';
+  format?: 'antigravity' | 'gemini-cli';
   title?: string;
   model?: string;
   cwd?: string;
@@ -114,6 +121,38 @@ export function createGeminiState(meta?: GeminiMeta): GeminiState {
 
 // ------------------------------------------------------------------ ferramentas
 
+/**
+ * O Antigravity serializa cada valor de `tool_calls[].args` no `transcript.jsonl` como string JSON
+ * (ex.: `Path: "\"C:\\\\Users\\\\ExampleUser\\\\demo\\\\package.json\""`, `steps: "[{...}]"`).
+ * Decodifica esses valores de volta para o tipo real sem quebrar argumentos já decodificados.
+ */
+export function decodeAntigravityArgs(raw: Rec): Rec {
+  const out: Rec = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v !== 'string') {
+      out[k] = v;
+      continue;
+    }
+    const s = v.trim();
+    if (!s) {
+      out[k] = v;
+      continue;
+    }
+    const ch = s[0];
+    if (ch === '"' || ch === '[' || ch === '{' || s === 'true' || s === 'false' || s === 'null' || /^-?\d+(?:\.\d+)?$/.test(s)) {
+      try {
+        out[k] = JSON.parse(s);
+        continue;
+      } catch {
+        // fica como string original
+      }
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
+/** Extrai o caminho de arquivo/pasta mais provável dos argumentos de uma ferramenta do Antigravity ou Gemini CLI. */
 export function extractToolPath(args: Rec): string | undefined {
   for (const k of ['Path', 'TargetFile', 'AbsolutePath', 'File', 'SearchPath', 'DirectoryPath', 'SearchDirectory', 'Cwd', 'file_path', 'path', 'dir_path', 'directory', 'target_file']) {
     const v = str(args[k]);
@@ -123,6 +162,7 @@ export function extractToolPath(args: Rec): string | undefined {
 }
 
 /**
+ * Converte uma chamada de ferramenta do Antigravity ou do Gemini CLI em ActivityDescription (reaproveita describeTool
  * do shared/activity.ts mapeando os nomes nativos para o vocabulário do escritório).
  */
 export function describeGeminiTool(rawName: string, rawArgs: Rec): { desc: ActivityDescription; tool: string } {
@@ -130,6 +170,7 @@ export function describeGeminiTool(rawName: string, rawArgs: Rec): { desc: Activ
   const lower = name.toLowerCase();
   const pathArg = extractToolPath(rawArgs);
 
+  // MCP explícito no Antigravity (call_mcp_tool) ou prefixo mcp_*
   if (lower === 'call_mcp_tool') {
     const server = str(rawArgs.ServerName) ?? str(rawArgs.server) ?? 'mcp';
     const tool = str(rawArgs.ToolName) ?? str(rawArgs.tool) ?? name;
@@ -220,6 +261,7 @@ export function describeGeminiTool(rawName: string, rawArgs: Rec): { desc: Activ
   }
 }
 
+/** Converte `steps` do Antigravity `update_steps` ou `todos` do Gemini CLI em TaskItem[]. */
 function parseTaskList(raw: unknown): TaskItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: TaskItem[] = [];
@@ -235,6 +277,7 @@ function parseTaskList(raw: unknown): TaskItem[] | undefined {
   return out.length ? out : undefined;
 }
 
+/** Converte uma URI `file:///...` (como `workspace_uris` do Antigravity) em caminho de sistema normalizado. */
 export function fileUriToPath(raw: string): string | undefined {
   const s = raw.trim();
   if (!/^file:\/\//i.test(s)) return undefined;
@@ -297,7 +340,6 @@ function matchKnownProjectRoot(p: string, projectRoots?: ReadonlyMap<string, str
 
 /**
  * - Ignora a pasta interna de dados `.gemini/`;
- *   (ou `<base>/<projeto>` como reserva);
  * - Encaixa arquivos dentro de um projeto conhecido em `projectRoots` direto na raiz do projeto.
  */
 export function normalizeGeminiWorkspace(rawPath: string, projectRoots?: ReadonlyMap<string, string>): string | undefined {
@@ -369,7 +411,7 @@ export function sanitizeGeminiTitle(raw: string): string {
   return truncate(maskSecrets(collapsed.slice(0, 1_000)), TITLE_MAX);
 }
 
-/** First safe line of the Gemini CLI prompt. */
+/** First safe line of the user prompt. */
 export function cleanPromptForTitle(raw: string): string {
   return sanitizeGeminiTitle(raw);
 }
@@ -409,6 +451,7 @@ function recordPath(state: GeminiState, p: string | undefined): void {
   if (state.seenPaths.length < 32 && !state.seenPaths.includes(p)) state.seenPaths.push(p);
 }
 
+/** Interpreta uma linha JSON de Antigravity (`transcript.jsonl`) ou Gemini CLI (`session-*.jsonl`). */
 export function parseGeminiLine(state: GeminiState, rawLine: string, ctx: GeminiParseCtx): GeminiLineResult {
   const out: GeminiLineResult = { at: ctx.now, activities: [], signals: [], changed: false };
   if (rawLine.length < 2) return out;
@@ -466,8 +509,14 @@ export function parseGeminiLine(state: GeminiState, rawLine: string, ctx: Gemini
     return out;
   }
 
-  // ---- Gemini CLI: mensagens individuais (`type: "user" | "gemini" | "info" | "error"`)
+  // ---- 3. Google Antigravity: passos com `step_index` ou tipos em MAIÚSCULAS
   const typeStr = str(j.type);
+  if (typeof j.step_index === 'number' || (typeStr && /^(USER_INPUT|PLANNER_RESPONSE|GENERIC|SYSTEM_MESSAGE|EPHEMERAL_MESSAGE|ERROR_MESSAGE|CHECKPOINT)$/.test(typeStr))) {
+    applyAntigravityStep(state, j, out, ctx);
+    return out;
+  }
+
+  // ---- 4. Gemini CLI: mensagens individuais (`type: "user" | "gemini" | "info" | "error"`)
   if (typeStr === 'user' || typeStr === 'gemini' || typeStr === 'info' || typeStr === 'error') {
     applyGeminiCliMessage(state, j, out, ctx);
     return out;
@@ -479,6 +528,134 @@ export function parseGeminiLine(state: GeminiState, rawLine: string, ctx: Gemini
 /** Interpreta um arquivo completo legado do Gemini CLI (`session-*.json`). */
 export function parseGeminiJsonSession(state: GeminiState, rawText: string, ctx: GeminiParseCtx): GeminiLineResult {
   return parseGeminiLine(state, rawText, ctx);
+}
+
+/** Passo do Antigravity `transcript.jsonl`. */
+function applyAntigravityStep(state: GeminiState, j: Rec, out: GeminiLineResult, ctx: GeminiParseCtx): void {
+  state.format = 'antigravity';
+  const ts = toMs(j.created_at);
+  if (ts !== undefined) {
+    out.at = ts;
+    if (state.firstAt === undefined || ts < state.firstAt) state.firstAt = ts;
+    if (state.lastAt === undefined || ts > state.lastAt) state.lastAt = ts;
+  }
+  const stepKey = typeof j.step_index === 'number' ? `s${j.step_index}` : undefined;
+  const type = str(j.type) ?? '';
+  const status = str(j.status) ?? '';
+
+  if (type === 'USER_INPUT') {
+    state.turnOpen = true;
+    out.signals.push({ type: 'turnStart' });
+    const content = str(j.content) ?? '';
+    recordPrompt(state, out, ctx, content, stepKey);
+    return;
+  }
+
+  if (type === 'PLANNER_RESPONSE') {
+    const model = str(j.model);
+    if (model && model !== state.model) {
+      state.model = model;
+      out.changed = true;
+    }
+    const inputTok = num(j.input_tokens) ?? 0;
+    const cacheTok = num(j.cache_read_tokens) ?? 0;
+    const outputTok = num(j.output_tokens) ?? 0;
+    const tin = inputTok + cacheTok;
+    if (tin || outputTok) {
+      if (stepKey) {
+        const prev = state.seenTokens.get(stepKey);
+        const dIn = Math.max(0, tin - (prev?.in ?? 0));
+        const dOut = Math.max(0, outputTok - (prev?.out ?? 0));
+        if (!prev && state.seenTokens.size >= SEEN_STATS_MAX) {
+          state.seenTokens.delete(state.seenTokens.keys().next().value as string);
+        }
+        state.seenTokens.set(stepKey, { in: Math.max(prev?.in ?? 0, tin), out: Math.max(prev?.out ?? 0, outputTok) });
+        if (dIn || dOut) {
+          state.stats.tokensIn += dIn;
+          state.stats.tokensOut += dOut;
+          out.changed = true;
+        }
+      } else {
+        state.stats.tokensIn += tin;
+        state.stats.tokensOut += outputTok;
+        out.changed = true;
+      }
+    }
+
+    const calls = Array.isArray(j.tool_calls) ? j.tool_calls : [];
+    const content = str(j.content);
+    const thinking = str(j.thinking);
+
+    if (calls.length) {
+      state.turnOpen = true;
+      out.signals.push({ type: 'turnStart' });
+      let askedUser = false;
+      calls.forEach((rawCall, idx) => {
+        const tc = rec(rawCall);
+        const toolName = str(tc?.name);
+        if (!toolName) return;
+        const args = decodeAntigravityArgs(rec(tc?.args) ?? {});
+        const callKey = stepKey ? `${stepKey}.${idx}` : undefined;
+        const lower = toolName.toLowerCase();
+        if (!callKey || !state.seenToolCalls.has(callKey)) {
+          if (callKey) {
+            if (state.seenToolCalls.size >= SEEN_STATS_MAX) {
+              state.seenToolCalls.delete(state.seenToolCalls.values().next().value as string);
+            }
+            state.seenToolCalls.add(callKey);
+          }
+          state.stats.toolCalls++;
+          if (lower === 'invoke_subagent' || lower === 'delegate_task') state.stats.subagents++;
+        }
+        out.changed = true;
+        if (lower === 'ask_question') askedUser = true;
+        if (lower === 'update_steps') {
+          const tasks = parseTaskList(args.steps);
+          if (tasks) state.tasks = tasks;
+        }
+        recordPath(state, extractToolPath(args));
+        const { desc, tool } = describeGeminiTool(toolName, args);
+        pushActivity(state, out, ctx, desc, { key: callKey, tool });
+      });
+      if (askedUser) out.signals.push({ type: 'waiting', reason: tr('responder uma pergunta') });
+      return;
+    }
+
+    if (content) {
+      pushActivity(state, out, ctx, SPECIAL.respond(content), { key: stepKey });
+      if (status === 'DONE' || !status) {
+        state.turnOpen = false;
+        out.signals.push({ type: 'turnEnd' });
+      } else {
+        out.signals.push({ type: 'progress' });
+      }
+      return;
+    }
+
+    if (thinking) {
+      if (state.current?.kind !== 'think' || out.at - state.current.at >= 30_000) {
+        pushActivity(state, out, ctx, SPECIAL.think(), { key: stepKey });
+      }
+      out.signals.push({ type: 'progress' });
+    }
+    return;
+  }
+
+  if (type === 'ERROR_MESSAGE' || status === 'ERROR') {
+    const err = str(j.error) ?? str(j.content) ?? tr('erro no agente');
+    pushActivity(state, out, ctx, SPECIAL.error(err), { key: stepKey, error: true });
+    out.signals.push({ type: 'progress' });
+    return;
+  }
+
+  if (type === 'GENERIC') {
+    if (status === 'RUNNING') {
+      state.turnOpen = true;
+      out.signals.push({ type: 'turnStart' });
+    } else {
+      out.signals.push({ type: 'progress' });
+    }
+  }
 }
 
 /** Mensagem individual do Gemini CLI (`session-*.jsonl` ou `messages[]` do `session-*.json`). */
