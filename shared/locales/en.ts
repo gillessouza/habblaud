@@ -4012,4 +4012,6 @@ export const EN: Readonly<Record<string, string>> = {
   "Custo gravado nos transcripts (o Codex não grava custo, só tokens)": "Cost recorded in transcripts (Codex doesn't record cost, only tokens)",
   "Custo gravado nos transcripts (o Gemini não grava custo, só tokens)": "Cost recorded in transcripts (Gemini doesn't record cost, only tokens)",
   "Custo gravado nos transcripts (Codex e Gemini não gravam custo, só tokens)": "Cost recorded in transcripts (Codex and Gemini don't record cost, only tokens)",
+
+  "Gemini {0} ({1}): monta {2} de {3}, somente leitura.": "Gemini {0} ({1}): mounts {2} from {3}, read-only.",
 };
